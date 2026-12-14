@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { jsPDF } from "jspdf";
 import { apiRequest } from "../services/api";
+import Process9Header from "../components/Process9Header";
 
 function formatMoney(value) {
     return new Intl.NumberFormat("en-IN", {
@@ -97,6 +98,7 @@ function amountInWords(amount) {
     return `${result} Only`;
 }
 
+
 function downloadInvoicePdf(invoice, items) {
     const doc = new jsPDF({ unit: "mm", format: "a4" });
     const pageWidth = 210;
@@ -112,7 +114,7 @@ function downloadInvoicePdf(invoice, items) {
 
         doc.rect(left, y, right - left, 12);
         doc.text("S.No.", 14, y + 8);
-        doc.text("Description", 25, y + 8);
+        doc.text("Project Name", 25, y + 8);
         doc.text("Unit Price", 116, y + 5);
         doc.text("(Rs.)", 116, y + 9);
         doc.text("Qty", 145, y + 5);
@@ -146,6 +148,9 @@ function downloadInvoicePdf(invoice, items) {
     );
     doc.text(billAddress, left, 41);
 
+    doc.setFont("helvetica", "bold");
+    doc.text("GST No.: 06AAFCP9379M1ZL", left, 53);
+
     // From
     doc.setFont("helvetica", "bold");
     doc.text("From:", 108, 28);
@@ -159,29 +164,29 @@ function downloadInvoicePdf(invoice, items) {
 
     doc.setFont("helvetica", "bold");
     doc.text(`PAN No.: ${vendor.panNumber || ""}`, 108, 53);
-    doc.text(`Bill No.: ${invoice.invoice_number || ""}`, 108, 60);
+    doc.text(`GST No.: ${vendor.gstNumber || ""}`, 108, 59);
+    doc.text(`Bill No.: ${invoice.invoice_number || ""}`, 108, 66);
+
     doc.text(
         `Date: ${String(invoice.invoice_date || "").slice(0, 10)}`,
         108,
-        67
+        73
     );
 
-    doc.text(`Kind Attn: ${invoice.kind_attn || ""}`, left, 67);
-
     // Invoice items
-    let y = 76;
+    let y = 82;
     y = drawTableHeader(y);
 
     doc.setFont("helvetica", "normal");
     doc.setFontSize(8.5);
 
     items.forEach((item, index) => {
-        const descriptionLines = doc.splitTextToSize(
-            item.description || "",
+        const projectNameLines = doc.splitTextToSize(
+            item.project_name || "",
             83
         );
 
-        const rowHeight = Math.max(10, descriptionLines.length * 4 + 4);
+        const rowHeight = Math.max(10, projectNameLines.length * 4 + 4);
 
         if (y + rowHeight > 245) {
             doc.addPage();
@@ -197,7 +202,7 @@ function downloadInvoicePdf(invoice, items) {
         doc.line(166, y, 166, y + rowHeight);
 
         doc.text(String(index + 1), 16, y + 6);
-        doc.text(descriptionLines, 24, y + 6);
+        doc.text(projectNameLines, 24, y + 6);
         doc.text(String(Number(item.unit_price).toFixed(4)), 114, y + 6);
         doc.text(String(item.quantity_words), 144, y + 6);
         doc.text(Number(item.line_total).toFixed(2), 168, y + 6);
@@ -208,7 +213,7 @@ function downloadInvoicePdf(invoice, items) {
     // Terms and total
     y += 5;
 
-    if (y + 92 > 280) {
+    if (y + 100 > 280) {
         doc.addPage();
         y = 20;
     }
@@ -225,21 +230,61 @@ function downloadInvoicePdf(invoice, items) {
     doc.text("Total (Rs.):", 145, y + 5);
     doc.text(formatMoney(total).replace("₹", "Rs. "), 145, y + 13);
 
-    doc.setFont("helvetica", "bold");
     doc.text("Total Invoice Amount in words:", left, y + 27);
 
     doc.setFont("helvetica", "normal");
     const words = doc.splitTextToSize(amountInWords(total), 180);
     doc.text(words, left, y + 34);
 
-    // Signatures
-    const signatureY = y + 54;
+    // Signature section - vendor signature on left
+    let signatureY = y + 65;
 
+    if (signatureY + 30 > 280) {
+        doc.addPage();
+        signatureY = 35;
+    }
+
+    // Add saved vendor signature image
+    if (vendor.signatureData) {
+        try {
+            const signatureData = vendor.signatureData;
+            const imageFormat = signatureData.startsWith("data:image/png")
+                ? "PNG"
+                : "JPEG";
+
+            const imageProperties = doc.getImageProperties(signatureData);
+
+            const maxWidth = 55;
+            const maxHeight = 18;
+
+            const scale = Math.min(
+                maxWidth / imageProperties.width,
+                maxHeight / imageProperties.height
+            );
+
+            const imageWidth = imageProperties.width * scale;
+            const imageHeight = imageProperties.height * scale;
+
+            doc.addImage(
+                signatureData,
+                imageFormat,
+                left,
+                signatureY - imageHeight - 3,
+                imageWidth,
+                imageHeight
+            );
+        } catch (error) {
+            console.error("Unable to add vendor signature to PDF:", error);
+        }
+    }
+
+    // Signature lines and labels
     doc.line(left, signatureY, 92, signatureY);
     doc.line(117, signatureY, right, signatureY);
 
     doc.setFont("helvetica", "bold");
-    doc.text("Receiver's Name & Signature", left, signatureY + 6);
+    doc.setFontSize(9);
+    doc.text("Vendor Signature", left, signatureY + 6);
     doc.text("Authorised Signatory", 117, signatureY + 6);
 
     // Payment note
@@ -257,19 +302,22 @@ function downloadInvoicePdf(invoice, items) {
         signatureY + 22
     );
 
-    // Bank details
+    // Bank details - below signature section
     const bankY = signatureY + 34;
 
     if (bankY + 40 > 285) {
         doc.addPage();
+
         doc.setFont("helvetica", "bold");
         doc.setFontSize(10);
         doc.text("Bank Details", left, 18);
+
         drawBankDetails(doc, vendor, 24, left);
     } else {
         doc.setFont("helvetica", "bold");
         doc.setFontSize(10);
-        doc.text("Bank Details --", left, bankY);
+        doc.text("Bank Details", left, bankY);
+
         drawBankDetails(doc, vendor, bankY + 6, left);
     }
 
@@ -278,6 +326,7 @@ function downloadInvoicePdf(invoice, items) {
 
     doc.save(`${safeNumber}.pdf`);
 }
+
 
 function drawBankDetails(doc, vendor, y, x) {
     const bankRows = [
@@ -367,6 +416,8 @@ function Invoices() {
     };
 
     return (
+        <>
+        <Process9Header />
         <div className="invoice-page">
             <div className="invoice-container">
 
@@ -548,6 +599,7 @@ function Invoices() {
                 </section>
             </div>
         </div>
+        </>
     );
 }
 

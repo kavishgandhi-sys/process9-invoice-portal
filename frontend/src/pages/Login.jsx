@@ -1,6 +1,6 @@
 
 import { useState } from "react";
-import { Link, useLocation, useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 
 function Login() {
@@ -20,9 +20,14 @@ function Login() {
 
     try {
       const user = await login(email, password);
+
+      if (!["vendor", "pm", "accounts"].includes(user.role)) {
+        throw new Error("Your account does not have a valid role.");
+      }
+
       navigate(`/${user.role}/dashboard`, { replace: true });
     } catch (err) {
-      setError(err.message);
+      setError(err.message || "Unable to sign in. Please try again.");
     } finally {
       setLoading(false);
     }
@@ -32,8 +37,20 @@ function Login() {
     <div className="auth-page">
       <section className="auth-brand-panel">
         <div className="brand">
-          <div className="brand-logo">P9</div>
-          <span>Process9</span>
+          <img
+            src="/process9-logo.webp"
+            alt="Process9"
+            style={{
+              width: "100%",
+              maxWidth: "290px",
+              height: "auto",
+              objectFit: "contain",
+              background: "#ffffff",
+              borderRadius: "8px",
+              padding: "8px",
+              boxSizing: "border-box",
+            }}
+          />
         </div>
 
         <div className="brand-content">
@@ -43,6 +60,7 @@ function Login() {
             Submit, review, approve and track invoices
             through a centralized workspace.
           </p>
+
           <div className="feature-list">
             <p>✓ Simple invoice submission</p>
             <p>✓ Transparent approval workflow</p>
@@ -55,14 +73,10 @@ function Login() {
 
       <section className="auth-form-panel">
         <div className="auth-form">
-          <div className="mobile-brand brand">
-            <div className="brand-logo">P9</div>
-            <span>Process9</span>
-          </div>
-
           <h2>Welcome back</h2>
+
           <p className="muted">
-            Sign in using your registered email address.
+            Sign in using your Process9 company credentials.
           </p>
 
           {location.state?.message && (
@@ -75,7 +89,7 @@ function Login() {
             <label>Email Address</label>
             <input
               type="email"
-              placeholder="Enter your email"
+              placeholder="Enter your company email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               required
@@ -90,16 +104,19 @@ function Login() {
               required
             />
 
-            {error && <div className="error-message">{error}</div>}
+            {error && (
+              <div className="error-message">{error}</div>
+            )}
 
-            <button className="primary-button" disabled={loading}>
+            <button
+              type="submit"
+              className="primary-button"
+              disabled={loading}
+            >
               {loading ? "Signing in..." : "Sign in"}
             </button>
           </form>
 
-          <p className="auth-bottom">
-            Are you a new vendor? <Link to="/register">Register here</Link>
-          </p>
           <p className="muted support-text">
             Having trouble signing in? Contact your administrator.
           </p>

@@ -111,9 +111,21 @@ function Dashboard() {
     <div className="dashboard-page">
       <aside className="dashboard-sidebar">
         <div className="brand">
-          <div className="brand-logo">P9</div>
-          <span>Process9</span>
-        </div>
+  <img
+    src="/process9-logo.webp"
+    alt="Process9"
+    style={{
+      width: "100%",
+      maxWidth: "290px",
+      height: "auto",
+      objectFit: "contain",
+      background: "#ffffff",
+      borderRadius: "8px",
+      padding: "8px",
+      boxSizing: "border-box"
+    }}
+  />
+</div>
 
         <p className="sidebar-label">WORKSPACE</p>
         <div className="sidebar-link active">Dashboard</div>

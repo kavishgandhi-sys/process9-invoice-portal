@@ -52,12 +52,14 @@ i.payment_reference,
 // 2. Invoice Details
 router.get("/invoices/:id", async (req, res) => {
     try {
+
         const invoiceResult = await pool.query(
             `SELECT
         i.*,
         u.full_name AS vendor_name,
         u.email AS vendor_email,
         vp.pan_number,
+        vp.gst_number AS vendor_gst_number,
         vp.address AS vendor_address,
         vp.account_holder_name,
         vp.bank_name,
@@ -65,7 +67,19 @@ router.get("/invoices/:id", async (req, res) => {
         vp.ifsc_code,
         vp.bank_branch,
         vp.bank_city,
-        vp.account_type
+        vp.account_type,
+
+        CASE
+            WHEN vp.signature_data IS NOT NULL
+             AND vp.signature_mime_type IS NOT NULL
+            THEN
+                'data:' || vp.signature_mime_type ||
+                ';base64,' || encode(vp.signature_data, 'base64')
+            ELSE NULL
+        END AS vendor_signature,
+
+        vp.signature_file_name AS vendor_signature_file_name
+
       FROM invoices i
       JOIN users u ON u.id = i.vendor_user_id
       LEFT JOIN vendor_profiles vp ON vp.user_id = u.id
@@ -73,6 +87,7 @@ router.get("/invoices/:id", async (req, res) => {
       AND i.status IN ('forwarded_to_accounts', 'paid')`,
             [req.params.id]
         );
+
 
         if (!invoiceResult.rows.length) {
             return res.status(404).json({
@@ -237,5 +252,103 @@ router.put("/invoices/:id/payment", async (req, res) => {
         client.release();
     }
 });
+
+
+// 4. Bulk Mark Selected Invoices as Paid
+
+// 4. Bulk Mark Selected Invoices as Paid
+router.post("/invoices/bulk-mark-paid", async (req, res) => {
+    const client = await pool.connect();
+
+    try {
+        const { invoiceIds } = req.body;
+
+        if (
+            !Array.isArray(invoiceIds) ||
+            invoiceIds.length === 0 ||
+            invoiceIds.some(
+                id => !Number.isInteger(Number(id)) || Number(id) <= 0
+            )
+        ) {
+            return res.status(400).json({
+                message: "Please provide valid invoice IDs."
+            });
+        }
+
+        const uniqueIds = [...new Set(invoiceIds.map(Number))];
+
+        await client.query("BEGIN");
+
+        const result = await client.query(
+            `SELECT id, vendor_user_id, invoice_number, total_amount
+             FROM invoices
+             WHERE id = ANY($1::bigint[])
+               AND status = 'forwarded_to_accounts'
+             FOR UPDATE`,
+            [uniqueIds]
+        );
+
+        const eligibleInvoices = result.rows;
+
+        for (const invoice of eligibleInvoices) {
+            await client.query(
+                `UPDATE invoices
+                 SET payment_date = COALESCE(payment_date, CURRENT_DATE),
+                     payment_mode = COALESCE(
+                         NULLIF(TRIM(payment_mode), ''),
+                         'NEFT'
+                     ),
+                     tds_amount = COALESCE(
+                         NULLIF(tds_amount, 0),
+                         ROUND(total_amount * 0.02, 2)
+                     ),
+                     net_paid_amount = total_amount - COALESCE(
+                         NULLIF(tds_amount, 0),
+                         ROUND(total_amount * 0.02, 2)
+                     ),
+                     paid_by_user_id = $1,
+                     paid_at = NOW(),
+                     status = 'paid'
+                 WHERE id = $2`,
+                [req.user.id, invoice.id]
+            );
+
+            await client.query(
+                `INSERT INTO notifications
+                 (user_id, title, message, notification_type, related_invoice_id)
+                 VALUES ($1, $2, $3, $4, $5)`,
+                [
+                    invoice.vendor_user_id,
+                    "Payment Updated",
+                    `Your invoice ${invoice.invoice_number} has been marked as paid.`,
+                    "payment",
+                    invoice.id
+                ]
+            );
+        }
+
+        await client.query("COMMIT");
+
+        res.json({
+            message: "Bulk payment processing completed.",
+            paidCount: eligibleInvoices.length,
+            skippedCount: uniqueIds.length - eligibleInvoices.length
+        });
+
+    } catch (error) {
+        await client.query("ROLLBACK");
+
+        console.error("Bulk payment error:", error);
+
+        res.status(500).json({
+            message: "Unable to process bulk payments."
+        });
+
+    } finally {
+        client.release();
+    }
+});
+
+
 
 export default router;

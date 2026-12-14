@@ -46,9 +46,10 @@ router.use(authenticateToken, authorizeRoles("pm"));
 
 router.get("/dashboard", async (req, res) => {
     try {
-        const month = req.query.month;
 
-        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month || "")) {
+        const month = req.query.month || null;
+
+        if (month && !/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
             return res.status(400).json({
                 message: "Please select a valid month."
             });
@@ -68,7 +69,19 @@ router.get("/dashboard", async (req, res) => {
 i.approved_at,
 i.paid_at,
 i.invoice_month,
-i.kind_attn
+COALESCE(
+    (
+        SELECT string_agg(DISTINCT u.full_name, ', ' ORDER BY u.full_name)
+        FROM invoice_items ii
+        CROSS JOIN LATERAL jsonb_array_elements_text(
+            COALESCE(ii.assigned_pm_ids, '[]'::jsonb)
+        ) AS pm_id
+        JOIN users u ON u.id = pm_id::bigint
+        WHERE ii.invoice_id = i.id
+    ),
+    i.kind_attn,
+    '—'
+) AS kind_attn
 
        FROM users v
 
@@ -77,14 +90,14 @@ i.kind_attn
 
        LEFT JOIN invoices i
          ON i.vendor_user_id = v.id
-        AND i.invoice_month = $1::date
+        AND ($1::date IS NULL OR i.invoice_month = $1::date)
 
        WHERE v.role = 'vendor'
 
        ORDER BY
          v.full_name,
          i.created_at DESC NULLS LAST`,
-            [`${month}-01`]
+            [month ? `${month}-01` : null]
         );
 
         const vendorMap = new Map();
@@ -145,32 +158,47 @@ i.kind_attn
 
 router.get("/invoices/:id", async (req, res) => {
     try {
+
         const invoiceResult = await pool.query(
             `SELECT
-        i.*,
-        u.full_name AS vendor_name,
-        u.email AS vendor_email,
+    i.*,
+    u.full_name AS vendor_name,
+    u.email AS vendor_email,
 
-        jsonb_build_object(
-          'fullName', i.vendor_snapshot->>'fullName',
-          'address', i.vendor_snapshot->>'address',
-          'panNumber', i.vendor_snapshot->>'panNumber',
-          'accountHolderName', i.vendor_snapshot->>'accountHolderName',
-          'bankName', i.vendor_snapshot->>'bankName',
-          'bankAccountNumber', i.vendor_snapshot->>'bankAccountNumber',
-          'ifscCode', i.vendor_snapshot->>'ifscCode',
-          'bankBranch', i.vendor_snapshot->>'bankBranch',
-          'bankCity', i.vendor_snapshot->>'bankCity',
-          'accountType', i.vendor_snapshot->>'accountType'
-        ) AS vendor_details
+    jsonb_build_object(
+      'fullName', i.vendor_snapshot->>'fullName',
+      'address', i.vendor_snapshot->>'address',
+      'panNumber', i.vendor_snapshot->>'panNumber',
+      'gstNumber', COALESCE(vp.gst_number, i.vendor_snapshot->>'gstNumber'),
+      'accountHolderName', i.vendor_snapshot->>'accountHolderName',
+      'bankName', i.vendor_snapshot->>'bankName',
+      'bankAccountNumber', i.vendor_snapshot->>'bankAccountNumber',
+      'ifscCode', i.vendor_snapshot->>'ifscCode',
+      'bankBranch', i.vendor_snapshot->>'bankBranch',
+      'bankCity', i.vendor_snapshot->>'bankCity',
+      'accountType', i.vendor_snapshot->>'accountType',
+      'signatureData',
+        CASE
+          WHEN vp.signature_data IS NOT NULL
+           AND vp.signature_mime_type IS NOT NULL
+          THEN
+            'data:' || vp.signature_mime_type ||
+            ';base64,' || encode(vp.signature_data, 'base64')
+          ELSE ''
+        END,
+      'signatureFileName', vp.signature_file_name
+    ) AS vendor_details
 
-       FROM invoices i
-       JOIN users u ON u.id = i.vendor_user_id
+   FROM invoices i
+   JOIN users u ON u.id = i.vendor_user_id
+   LEFT JOIN vendor_profiles vp ON vp.user_id = u.id
 
-       WHERE i.id = $1
-         AND u.role = 'vendor'`,
+   WHERE i.id = $1
+     AND u.role = 'vendor'`,
             [req.params.id]
         );
+
+
 
         if (invoiceResult.rows.length === 0) {
             return res.status(404).json({
@@ -182,10 +210,21 @@ router.get("/invoices/:id", async (req, res) => {
             await Promise.all([
 
                 pool.query(
-                    `SELECT *
-           FROM invoice_items
-           WHERE invoice_id = $1
-           ORDER BY line_number`,
+                    `SELECT
+     ii.*,
+     COALESCE(
+       (
+         SELECT string_agg(u.full_name, ', ' ORDER BY u.full_name)
+         FROM jsonb_array_elements_text(
+           COALESCE(ii.assigned_pm_ids, '[]'::jsonb)
+         ) AS pm_id
+         JOIN users u ON u.id = pm_id::bigint
+       ),
+       ''
+     ) AS assigned_by
+   FROM invoice_items ii
+   WHERE ii.invoice_id = $1
+   ORDER BY ii.line_number`,
                     [req.params.id]
                 ),
 
@@ -250,8 +289,9 @@ router.get("/invoices/:id", async (req, res) => {
 });
 
 
+
 // ==========================================
-// REQUEST CORRECTIONS + SCREENSHOTS
+// REQUEST ITEM-SPECIFIC CORRECTIONS + SCREENSHOTS
 // ==========================================
 
 router.post(
@@ -261,11 +301,33 @@ router.post(
         const message = req.body.message?.trim();
         const files = req.files || [];
 
+        let itemIds = [];
+
+        try {
+            itemIds = JSON.parse(req.body.itemIds || "[]");
+        } catch {
+            return res.status(400).json({
+                message: "Invalid item selection."
+            });
+        }
+
         if (!message) {
             return res.status(400).json({
                 message: "Please enter a correction message."
             });
         }
+
+        if (
+            !Array.isArray(itemIds) ||
+            itemIds.length === 0 ||
+            itemIds.some(id => !/^\d+$/.test(String(id)))
+        ) {
+            return res.status(400).json({
+                message: "Please select at least one valid invoice item for correction."
+            });
+        }
+
+        itemIds = [...new Set(itemIds.map(String))];
 
         const client = await pool.connect();
 
@@ -274,9 +336,9 @@ router.post(
 
             const invoiceResult = await client.query(
                 `SELECT id, vendor_user_id, status
-         FROM invoices
-         WHERE id = $1
-         FOR UPDATE`,
+                 FROM invoices
+                 WHERE id = $1
+                 FOR UPDATE`,
                 [req.params.id]
             );
 
@@ -300,31 +362,58 @@ router.post(
                 });
             }
 
-            // Create correction comment
+            // Verify that every selected item belongs to this invoice
+            // and has not already been approved.
+            const selectedItemsResult = await client.query(
+                `SELECT id, approved_at
+                 FROM invoice_items
+                 WHERE invoice_id = $1
+                   AND id = ANY($2::bigint[])
+                 FOR UPDATE`,
+                [invoice.id, itemIds]
+            );
+
+            if (selectedItemsResult.rows.length !== itemIds.length) {
+                await client.query("ROLLBACK");
+
+                return res.status(400).json({
+                    message: "One or more selected items do not belong to this invoice."
+                });
+            }
+
+            if (selectedItemsResult.rows.some(item => item.approved_at)) {
+                await client.query("ROLLBACK");
+
+                return res.status(409).json({
+                    message: "Already approved items cannot be sent for correction."
+                });
+            }
+
+            // Create correction comment.
             const commentResult = await client.query(
                 `INSERT INTO invoice_comments (
-          invoice_id,
-          author_user_id,
-          message,
-          comment_type
-        )
-        VALUES ($1, $2, $3, 'correction')
-        RETURNING id`,
+                    invoice_id,
+                    author_user_id,
+                    message,
+                    comment_type
+                )
+                VALUES ($1, $2, $3, 'correction')
+                RETURNING id`,
                 [invoice.id, req.user.id, message]
             );
 
             const commentId = commentResult.rows[0].id;
 
-            // Save screenshot attachments
+            // Save screenshot attachments.
             for (const file of files) {
                 await client.query(
                     `INSERT INTO invoice_comment_attachments (
-            comment_id,
-            file_name,
-            mime_type,
-            file_data
-          )
-          VALUES ($1, $2, $3, $4)`,
+                        comment_id,
+                        file_name,
+                        mime_type,
+                        file_data
+                    )
+                    VALUES ($1, $2, $3, $4)`,
                     [
                         commentId,
                         file.originalname,
@@ -334,29 +423,29 @@ router.post(
                 );
             }
 
-            // Update invoice status
-            // Update invoice status to correction required
+            // Save only the selected item IDs for this correction round.
             await client.query(
                 `UPDATE invoices
-     SET
-       status = 'correction_required',
-       approved_at = NULL,
-       paid_at = NULL
-     WHERE id = $1`,
-                [invoice.id]
+                 SET
+                    status = 'correction_required',
+                    correction_item_ids = $1::jsonb,
+                    approved_at = NULL,
+                    paid_at = NULL
+                 WHERE id = $2`,
+                [JSON.stringify(itemIds), invoice.id]
             );
 
-            // Notify vendor
+            // Notify vendor.
             await client.query(
                 `INSERT INTO notifications (
-          user_id,
-          title,
-          message,
-          notification_type,
-          related_user_id,
-          related_invoice_id
-        )
-        VALUES ($1,$2,$3,$4,$5,$6)`,
+                    user_id,
+                    title,
+                    message,
+                    notification_type,
+                    related_user_id,
+                    related_invoice_id
+                )
+                VALUES ($1, $2, $3, $4, $5, $6)`,
                 [
                     invoice.vendor_user_id,
                     "Invoice correction required",
@@ -371,7 +460,8 @@ router.post(
 
             res.json({
                 message: "Correction request and screenshots sent successfully.",
-                attachmentCount: files.length
+                attachmentCount: files.length,
+                correctionItemIds: itemIds
             });
 
         } catch (error) {
@@ -390,17 +480,19 @@ router.post(
 );
 
 
+
 // ==========================================
-// APPROVE INVOICE: ANY PM
+// APPROVE INDIVIDUAL INVOICE ITEM: ANY PM
 // ==========================================
 
-router.post("/invoices/:id/approve", async (req, res) => {
+router.post("/invoices/:id/items/:itemId/approve", async (req, res) => {
     const client = await pool.connect();
 
     try {
         await client.query("BEGIN");
 
-        const result = await client.query(
+        // Lock invoice so simultaneous approvals are handled safely.
+        const invoiceResult = await client.query(
             `SELECT id, vendor_user_id, status
        FROM invoices
        WHERE id = $1
@@ -408,75 +500,156 @@ router.post("/invoices/:id/approve", async (req, res) => {
             [req.params.id]
         );
 
-        const invoice = result.rows[0];
+        const invoice = invoiceResult.rows[0];
 
         if (!invoice) {
             await client.query("ROLLBACK");
-
             return res.status(404).json({
                 message: "Invoice not found."
             });
         }
 
-        if (
-            !["submitted", "resubmitted", "under_review"].includes(invoice.status)
-        ) {
+        if (!["submitted", "resubmitted", "under_review"].includes(invoice.status)) {
             await client.query("ROLLBACK");
-
             return res.status(409).json({
                 message: "This invoice cannot be approved at its current stage."
             });
         }
 
+        // Check that this item belongs to the invoice.
+        const itemResult = await client.query(
+            `SELECT id, approved_at
+       FROM invoice_items
+       WHERE id = $1 AND invoice_id = $2
+       FOR UPDATE`,
+            [req.params.itemId, invoice.id]
+        );
+
+        const item = itemResult.rows[0];
+
+        if (!item) {
+            await client.query("ROLLBACK");
+            return res.status(404).json({
+                message: "Invoice item not found."
+            });
+        }
+
+        if (item.approved_at) {
+            await client.query("ROLLBACK");
+            return res.status(409).json({
+                message: "This item has already been approved."
+            });
+        }
+
+        // Approve only this item.
+        await client.query(
+            `UPDATE invoice_items
+       SET
+         approved_at = NOW(),
+         approved_by_user_id = $1
+       WHERE id = $2 AND invoice_id = $3`,
+            [req.user.id, item.id, invoice.id]
+        );
+
+        // Check whether every item is approved.
         const approvalResult = await client.query(
-            `UPDATE invoices
-     SET
-       status = 'approved',
-       approved_at = NOW()
-     WHERE id = $1
-     RETURNING approved_at`,
+            `SELECT
+         COUNT(*) AS total_items,
+         COUNT(*) FILTER (WHERE approved_at IS NOT NULL) AS approved_items
+       FROM invoice_items
+       WHERE invoice_id = $1`,
             [invoice.id]
         );
 
-        console.log(
-            "Invoice approved:",
-            invoice.id,
-            approvalResult.rows[0].approved_at
-        );
+        const totalItems = Number(approvalResult.rows[0].total_items);
+        const approvedItems = Number(approvalResult.rows[0].approved_items);
 
-        await client.query(
-            `INSERT INTO notifications (
-        user_id,
-        title,
-        message,
-        notification_type,
-        related_user_id,
-        related_invoice_id
-      )
-      VALUES ($1,$2,$3,$4,$5,$6)`,
-            [
-                invoice.vendor_user_id,
-                "Invoice approved",
-                "Your invoice has been approved by the Project Manager.",
-                "invoice_approved",
-                req.user.id,
-                invoice.id
-            ]
-        );
+        let invoiceApproved = false;
+
+        // Automatically approve invoice when all items are approved.
+
+        let invoiceForwarded = false;
+        let finalInvoiceStatus = invoice.status;
+
+        // Automatically forward invoice when all items are approved.
+        if (totalItems > 0 && totalItems === approvedItems) {
+            await client.query(
+                `UPDATE invoices
+         SET
+           status = 'forwarded_to_accounts',
+           approved_at = NOW()
+         WHERE id = $1`,
+                [invoice.id]
+            );
+
+            // Notify vendor.
+            await client.query(
+                `INSERT INTO notifications (
+          user_id,
+          title,
+          message,
+          notification_type,
+          related_user_id,
+          related_invoice_id
+        )
+        VALUES ($1, $2, $3, $4, $5, $6)`,
+                [
+                    invoice.vendor_user_id,
+                    "Invoice approved and forwarded",
+                    "All items have been approved. Your invoice has been automatically forwarded to the Accounts team.",
+                    "invoice_approved",
+                    req.user.id,
+                    invoice.id
+                ]
+            );
+
+            // Notify all active Accounts users.
+            await client.query(
+                `INSERT INTO notifications (
+            user_id,
+            title,
+            message,
+            notification_type,
+            related_user_id,
+            related_invoice_id
+        )
+        SELECT
+            id,
+            'New invoice forwarded by PM',
+            'All items have been approved. The vendor invoice is ready for payment processing.',
+            'invoice_forwarded',
+            $1,
+            $2
+        FROM users
+        WHERE role = 'accounts'
+          AND is_active = TRUE`,
+                [req.user.id, invoice.id]
+            );
+
+            invoiceForwarded = true;
+            finalInvoiceStatus = "forwarded_to_accounts";
+        }
+
 
         await client.query("COMMIT");
 
         res.json({
-            message: "Invoice approved. It can now be forwarded to Accounts."
+            message: invoiceForwarded
+                ? "Item approved. All items are approved and the invoice has been automatically forwarded to Accounts."
+                : "Item approved successfully.",
+            itemId: item.id,
+            approvedItems,
+            totalItems,
+            invoiceStatus: finalInvoiceStatus
         });
 
     } catch (error) {
         await client.query("ROLLBACK");
 
-        console.error("Approval error:", error.message);
+        console.error("Item approval error:", error.message);
 
         res.status(500).json({
-            message: "Unable to approve invoice."
+            message: "Unable to approve invoice item."
         });
 
     } finally {

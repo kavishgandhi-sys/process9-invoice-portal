@@ -20,40 +20,16 @@ function roundMoney(value) {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
-function isValidDate(value) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) {
-    return false;
-  }
-
-  const date = new Date(`${value}T00:00:00Z`);
-
-  return (
-    !Number.isNaN(date.getTime()) &&
-    date.toISOString().slice(0, 10) === value
-  );
+function isValidInvoiceId(id) {
+  return /^\d+$/.test(String(id || ""));
 }
 
-
-// CREATE AND SUBMIT INVOICE
-router.post("/", async (req, res) => {
-  const { invoiceMonth, kindAttn, terms, items } = req.body;
-
-  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(invoiceMonth || "")) {
-    return res.status(400).json({
-      message: "Please select a valid invoice month."
-    });
-  }
-
-  if (!kindAttn?.trim()) {
-    return res.status(400).json({
-      message: "Please enter who assigned this project."
-    });
-  }
-
+// Validate and clean invoice items.
+function cleanInvoiceItems(items) {
   if (!Array.isArray(items) || items.length === 0) {
-    return res.status(400).json({
-      message: "Add at least one invoice item."
-    });
+    return {
+      error: "Add at least one invoice item."
+    };
   }
 
   const cleanItems = [];
@@ -62,15 +38,44 @@ router.post("/", async (req, res) => {
     if (
       typeof item.projectName !== "string" ||
       typeof item.taskName !== "string" ||
-      typeof item.description !== "string" ||
       !item.projectName.trim() ||
-      !item.taskName.trim() ||
-      !item.description.trim() ||
-      !isValidDate(item.workDate)
+      !item.taskName.trim()
     ) {
-      return res.status(400).json({
-        message: `Please complete all details in line ${index + 1}.`
-      });
+      return {
+        error: `Please complete Project Name and Task Name in line ${index + 1}.`
+      };
+    }
+
+    if (
+      typeof item.sourceLanguage !== "string" ||
+      typeof item.targetLanguage !== "string" ||
+      !item.sourceLanguage.trim() ||
+      !item.targetLanguage.trim()
+    ) {
+      return {
+        error: `Please enter Source Language and Target Language in line ${index + 1}.`
+      };
+    }
+
+    if (
+      item.assignedPmIds !== undefined &&
+      !Array.isArray(item.assignedPmIds)
+    ) {
+      return {
+        error: `Invalid PM selection in line ${index + 1}.`
+      };
+    }
+
+    const assignedPmIds = [
+      ...new Set(
+        (item.assignedPmIds || []).map(id => String(id).trim())
+      )
+    ];
+
+    if (assignedPmIds.some(id => !id)) {
+      return {
+        error: `Invalid PM selection in line ${index + 1}.`
+      };
     }
 
     const unitPrice = Number(item.unitPrice);
@@ -82,20 +87,103 @@ router.post("/", async (req, res) => {
       !Number.isInteger(quantityWords) ||
       quantityWords <= 0
     ) {
-      return res.status(400).json({
-        message: `Invalid unit price or word count in line ${index + 1}.`
-      });
+      return {
+        error: `Invalid unit price or word count in line ${index + 1}.`
+      };
     }
 
     cleanItems.push({
       projectName: item.projectName.trim(),
       taskName: item.taskName.trim(),
-      description: item.description.trim(),
-      workDate: item.workDate,
+      sourceLanguage: item.sourceLanguage.trim(),
+      targetLanguage: item.targetLanguage.trim(),
+      assignedPmIds,
       unitPrice,
       quantityWords,
       lineTotal: roundMoney(unitPrice * quantityWords)
     });
+  }
+
+  return { cleanItems };
+}
+
+// Validate selected PM accounts.
+async function validateAssignedPMs(client, cleanItems) {
+  const allPmIds = [
+    ...new Set(cleanItems.flatMap(item => item.assignedPmIds))
+  ];
+
+  if (allPmIds.length === 0) {
+    return true;
+  }
+
+  const pmResult = await client.query(
+    `SELECT id::text AS id
+     FROM users
+     WHERE role = 'pm'
+       AND is_active = TRUE
+       AND id::text = ANY($1::text[])`,
+    [allPmIds]
+  );
+
+  return pmResult.rows.length === allPmIds.length;
+}
+
+// Save invoice items including languages and PM assignments.
+async function insertInvoiceItems(client, invoiceId, cleanItems) {
+  for (const [index, item] of cleanItems.entries()) {
+    await client.query(
+      `INSERT INTO invoice_items (
+        invoice_id,
+        line_number,
+        project_name,
+        task_name,
+        description,
+        work_date,
+        source_language,
+        target_language,
+        unit_price,
+        quantity_words,
+        line_total,
+        assigned_pm_ids
+      )
+      VALUES (
+        $1,$2,$3,$4,NULL,NULL,$5,$6,$7,$8,$9,$10::jsonb
+      )`,
+      [
+        invoiceId,
+        index + 1,
+        item.projectName,
+        item.taskName,
+        item.sourceLanguage,
+        item.targetLanguage,
+        item.unitPrice,
+        item.quantityWords,
+        item.lineTotal,
+        JSON.stringify(item.assignedPmIds)
+      ]
+    );
+  }
+}
+
+
+// ==========================================
+// CREATE AND SUBMIT INVOICE
+// ==========================================
+
+router.post("/", async (req, res) => {
+  const { invoiceMonth, terms, items } = req.body;
+
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(invoiceMonth || "")) {
+    return res.status(400).json({
+      message: "Please select a valid invoice month."
+    });
+  }
+
+  const { cleanItems, error } = cleanInvoiceItems(items);
+
+  if (error) {
+    return res.status(400).json({ message: error });
   }
 
   const totalAmount = roundMoney(
@@ -107,27 +195,40 @@ router.post("/", async (req, res) => {
   try {
     await client.query("BEGIN");
 
-    // Fetch vendor profile only. No PM assignment is needed.
+    const validPMs = await validateAssignedPMs(client, cleanItems);
+
+    if (!validPMs) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        message: "One or more selected PMs are invalid or inactive."
+      });
+    }
+
     const vendorResult = await client.query(
-      `SELECT
-        u.full_name,
-        u.email,
-        vp.vendor_type,
-        vp.organization_type,
-        vp.address,
-        vp.pan_number,
-        vp.account_holder_name,
-        vp.bank_name,
-        vp.bank_account_number,
-        vp.ifsc_code,
-        vp.bank_branch,
-        vp.bank_city,
-        vp.account_type
-       FROM users u
-       JOIN vendor_profiles vp ON vp.user_id = u.id
-       WHERE u.id = $1`,
-      [req.user.id]
-    );
+  `SELECT
+    u.full_name,
+    u.email,
+    vp.vendor_type,
+    vp.organization_type,
+    vp.address,
+    vp.pan_number,
+    vp.gst_number,
+    vp.account_holder_name,
+    vp.bank_name,
+    vp.bank_account_number,
+    vp.ifsc_code,
+    vp.bank_branch,
+    vp.bank_city,
+    vp.account_type,
+    vp.signature_file_name,
+    vp.signature_mime_type,
+    REPLACE(ENCODE(vp.signature_data, 'base64'), E'\\n', '') AS signature_base64
+   FROM users u
+   JOIN vendor_profiles vp ON vp.user_id = u.id
+   WHERE u.id = $1`,
+  [req.user.id]
+);
 
     if (vendorResult.rows.length === 0) {
       await client.query("ROLLBACK");
@@ -139,24 +240,35 @@ router.post("/", async (req, res) => {
 
     const vendor = vendorResult.rows[0];
 
-    // Snapshot keeps the vendor details used at submission time.
-    const vendorSnapshot = {
-      fullName: vendor.full_name,
-      email: vendor.email,
-      vendorType: vendor.vendor_type,
-      organizationType: vendor.organization_type,
-      address: vendor.address,
-      panNumber: vendor.pan_number,
-      accountHolderName: vendor.account_holder_name,
-      bankName: vendor.bank_name,
-      bankAccountNumber: vendor.bank_account_number,
-      ifscCode: vendor.ifsc_code,
-      bankBranch: vendor.bank_branch,
-      bankCity: vendor.bank_city,
-      accountType: vendor.account_type
-    };
+    if (!vendor.signature_base64 || !vendor.signature_mime_type) {
+  await client.query("ROLLBACK");
 
-    // Store the name entered by the vendor in Kind Attn.
+  return res.status(400).json({
+    message: "Please upload your signature in Vendor Profile before submitting an invoice."
+  });
+}
+
+    const vendorSnapshot = {
+  fullName: vendor.full_name,
+  email: vendor.email,
+  vendorType: vendor.vendor_type,
+  organizationType: vendor.organization_type,
+  address: vendor.address,
+  panNumber: vendor.pan_number,
+  gstNumber: vendor.gst_number,
+
+  accountHolderName: vendor.account_holder_name,
+  bankName: vendor.bank_name,
+  bankAccountNumber: vendor.bank_account_number,
+  ifscCode: vendor.ifsc_code,
+  bankBranch: vendor.bank_branch,
+  bankCity: vendor.bank_city,
+  accountType: vendor.account_type,
+
+  signatureData: `data:${vendor.signature_mime_type};base64,${vendor.signature_base64}`,
+  signatureFileName: vendor.signature_file_name
+};
+
     const invoiceResult = await client.query(
       `INSERT INTO invoices (
         vendor_user_id,
@@ -175,11 +287,11 @@ router.post("/", async (req, res) => {
       [
         req.user.id,
         `${invoiceMonth}-01`,
-        kindAttn.trim(),
+        "",
         BILL_TO.name,
         BILL_TO.address,
         JSON.stringify(vendorSnapshot),
-        terms?.trim() || "",
+        typeof terms === "string" ? terms.trim() : "",
         totalAmount
       ]
     );
@@ -197,34 +309,7 @@ router.post("/", async (req, res) => {
       [invoiceNumber, invoiceId]
     );
 
-    // Save all line items.
-    for (const [index, item] of cleanItems.entries()) {
-      await client.query(
-        `INSERT INTO invoice_items (
-          invoice_id,
-          line_number,
-          project_name,
-          task_name,
-          description,
-          work_date,
-          unit_price,
-          quantity_words,
-          line_total
-        )
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-        [
-          invoiceId,
-          index + 1,
-          item.projectName,
-          item.taskName,
-          item.description,
-          item.workDate,
-          item.unitPrice,
-          item.quantityWords,
-          item.lineTotal
-        ]
-      );
-    }
+    await insertInvoiceItems(client, invoiceId, cleanItems);
 
     // Notify every active PM.
     await client.query(
@@ -281,7 +366,10 @@ router.post("/", async (req, res) => {
 });
 
 
+// ==========================================
 // GET ALL INVOICES OF LOGGED-IN VENDOR
+// ==========================================
+
 router.get("/", async (req, res) => {
   try {
     const result = await pool.query(
@@ -318,18 +406,21 @@ router.get("/", async (req, res) => {
 // VENDOR RESUBMITS CORRECTED INVOICE
 // ==========================================
 
-router.put("/:id/resubmit", async (req, res) => {
-  const { kindAttn, terms, items } = req.body;
+// ==========================================
+// VENDOR RESUBMITS ONLY CORRECTED ITEMS
+// ==========================================
 
-  if (!kindAttn?.trim()) {
-    return res.status(400).json({
-      message: "Project Assigned By / Kind Attn is required."
-    });
-  }
+router.put("/:id/resubmit", async (req, res) => {
+  if (!isValidInvoiceId(req.params.id)) {
+  return res.status(400).json({
+    message: "Invalid invoice ID."
+  });
+}
+  const { terms, items } = req.body;
 
   if (!Array.isArray(items) || items.length === 0) {
     return res.status(400).json({
-      message: "At least one invoice item is required."
+      message: "No corrected items were submitted."
     });
   }
 
@@ -337,16 +428,39 @@ router.put("/:id/resubmit", async (req, res) => {
 
   for (const [index, item] of items.entries()) {
     if (
+      !/^\d+$/.test(String(item.id || "")) ||
       typeof item.projectName !== "string" ||
       typeof item.taskName !== "string" ||
-      typeof item.description !== "string" ||
+      typeof item.sourceLanguage !== "string" ||
+      typeof item.targetLanguage !== "string" ||
       !item.projectName.trim() ||
       !item.taskName.trim() ||
-      !item.description.trim() ||
-      !isValidDate(item.workDate)
+      !item.sourceLanguage.trim() ||
+      !item.targetLanguage.trim()
     ) {
       return res.status(400).json({
-        message: `Please complete all details in line ${index + 1}.`
+        message: `Please complete all valid details in corrected item ${index + 1}.`
+      });
+    }
+
+    if (
+      item.assignedPmIds !== undefined &&
+      !Array.isArray(item.assignedPmIds)
+    ) {
+      return res.status(400).json({
+        message: `Invalid PM selection in corrected item ${index + 1}.`
+      });
+    }
+
+    const assignedPmIds = [
+      ...new Set(
+        (item.assignedPmIds || []).map(id => String(id).trim())
+      )
+    ];
+
+    if (assignedPmIds.some(id => !id)) {
+      return res.status(400).json({
+        message: `Invalid PM selection in corrected item ${index + 1}.`
       });
     }
 
@@ -360,33 +474,44 @@ router.put("/:id/resubmit", async (req, res) => {
       quantityWords <= 0
     ) {
       return res.status(400).json({
-        message: `Invalid unit price or word count in line ${index + 1}.`
+        message: `Invalid unit price or word count in corrected item ${index + 1}.`
       });
     }
 
     cleanItems.push({
+      id: String(item.id),
       projectName: item.projectName.trim(),
       taskName: item.taskName.trim(),
-      description: item.description.trim(),
-      workDate: item.workDate,
+      sourceLanguage: item.sourceLanguage.trim(),
+      targetLanguage: item.targetLanguage.trim(),
+      assignedPmIds,
       unitPrice,
       quantityWords,
       lineTotal: roundMoney(unitPrice * quantityWords)
     });
   }
 
-  const totalAmount = roundMoney(
-    cleanItems.reduce((sum, item) => sum + item.lineTotal, 0)
-  );
+  const submittedIds = cleanItems.map(item => item.id);
+
+  if (new Set(submittedIds).size !== submittedIds.length) {
+    return res.status(400).json({
+      message: "Duplicate invoice items were submitted."
+    });
+  }
 
   const client = await pool.connect();
 
   try {
     await client.query("BEGIN");
 
-    // Only the vendor who owns this invoice can resubmit it.
+    // Lock invoice before processing this correction round.
     const invoiceResult = await client.query(
-      `SELECT id, invoice_number, status
+      `SELECT
+          id,
+          invoice_number,
+          status,
+          correction_item_ids,
+          terms
        FROM invoices
        WHERE id = $1
          AND vendor_user_id = $2
@@ -412,78 +537,142 @@ router.put("/:id/resubmit", async (req, res) => {
       });
     }
 
-    // Update the same invoice. Invoice number is not changed.
-    // Reset previous approval and payment timestamps on resubmission.
+    let correctionIds = invoice.correction_item_ids || [];
+
+    if (typeof correctionIds === "string") {
+      correctionIds = JSON.parse(correctionIds);
+    }
+
+    correctionIds = correctionIds.map(String);
+
+    if (
+      correctionIds.length === 0 ||
+      correctionIds.length !== submittedIds.length ||
+      !correctionIds.every(id => submittedIds.includes(id))
+    ) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        message: "Please submit exactly the items requested for correction."
+      });
+    }
+
+    // Validate selected PMs.
+    const validPMs = await validateAssignedPMs(client, cleanItems);
+
+    if (!validPMs) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        message: "One or more selected PMs are invalid or inactive."
+      });
+    }
+
+    // Verify that the selected items still exist and are unapproved.
+    const existingItemsResult = await client.query(
+      `SELECT id, approved_at
+       FROM invoice_items
+       WHERE invoice_id = $1
+         AND id = ANY($2::bigint[])
+       FOR UPDATE`,
+      [invoice.id, correctionIds]
+    );
+
+    if (existingItemsResult.rows.length !== correctionIds.length) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        message: "One or more correction items could not be found."
+      });
+    }
+
+    if (existingItemsResult.rows.some(item => item.approved_at)) {
+      await client.query("ROLLBACK");
+
+      return res.status(409).json({
+        message: "An item selected for correction has already been approved."
+      });
+    }
+
+    // Update only the selected items.
+    // Existing item IDs and line numbers are preserved.
+    // Previously approved items are never touched.
+    for (const item of cleanItems) {
+      await client.query(
+        `UPDATE invoice_items
+         SET
+            project_name = $1,
+            task_name = $2,
+            source_language = $3,
+            target_language = $4,
+            unit_price = $5,
+            quantity_words = $6,
+            line_total = $7,
+            assigned_pm_ids = $8::jsonb,
+            approved_at = NULL,
+            approved_by_user_id = NULL
+         WHERE id = $9
+           AND invoice_id = $10`,
+        [
+          item.projectName,
+          item.taskName,
+          item.sourceLanguage,
+          item.targetLanguage,
+          item.unitPrice,
+          item.quantityWords,
+          item.lineTotal,
+          JSON.stringify(item.assignedPmIds),
+          item.id,
+          invoice.id
+        ]
+      );
+    }
+
+    // Recalculate the full invoice total, including untouched items.
+    const totalResult = await client.query(
+      `SELECT COALESCE(SUM(line_total), 0) AS total_amount
+       FROM invoice_items
+       WHERE invoice_id = $1`,
+      [invoice.id]
+    );
+
+    const totalAmount = roundMoney(
+      Number(totalResult.rows[0].total_amount || 0)
+    );
+
     await client.query(
       `UPDATE invoices
        SET
-         kind_attn = $1,
-         terms = $2,
-         total_amount = $3,
-         status = 'resubmitted',
-         submitted_at = NOW(),
-         approved_at = NULL,
-         paid_at = NULL
-       WHERE id = $4`,
+          terms = $1,
+          total_amount = $2,
+          status = 'resubmitted',
+          submitted_at = NOW(),
+          approved_at = NULL,
+          paid_at = NULL,
+          correction_item_ids = '[]'::jsonb
+       WHERE id = $3`,
       [
-        kindAttn.trim(),
-        terms?.trim() || "",
+        typeof terms === "string" ? terms.trim() : invoice.terms,
         totalAmount,
         invoice.id
       ]
     );
 
-    // Replace the old line items with corrected line items.
-    await client.query(
-      "DELETE FROM invoice_items WHERE invoice_id = $1",
-      [invoice.id]
-    );
-
-    for (const [index, item] of cleanItems.entries()) {
-      await client.query(
-        `INSERT INTO invoice_items (
-          invoice_id,
-          line_number,
-          project_name,
-          task_name,
-          description,
-          work_date,
-          unit_price,
-          quantity_words,
-          line_total
-        )
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-        [
-          invoice.id,
-          index + 1,
-          item.projectName,
-          item.taskName,
-          item.description,
-          item.workDate,
-          item.unitPrice,
-          item.quantityWords,
-          item.lineTotal
-        ]
-      );
-    }
-
-    // Record the resubmission in invoice history.
     await client.query(
       `INSERT INTO invoice_comments (
-        invoice_id,
-        author_user_id,
-        message,
-        comment_type
-      )
-      VALUES ($1, $2, $3, 'system')`,
+          invoice_id,
+          author_user_id,
+          message,
+          comment_type
+       )
+       VALUES ($1, $2, $3, 'system')`,
       [
         invoice.id,
         req.user.id,
-        "Vendor corrected and resubmitted this invoice."
+        "Vendor corrected and resubmitted the requested invoice items."
       ]
     );
 
-    // Notify every active PM.
     const vendorResult = await client.query(
       "SELECT full_name FROM users WHERE id = $1",
       [req.user.id]
@@ -493,23 +682,23 @@ router.put("/:id/resubmit", async (req, res) => {
 
     await client.query(
       `INSERT INTO notifications (
-        user_id,
-        title,
-        message,
-        notification_type,
-        related_user_id,
-        related_invoice_id
-      )
-      SELECT
-        id,
-        'Invoice resubmitted',
-        $1,
-        'invoice_resubmitted',
-        $2,
-        $3
-      FROM users
-      WHERE role = 'pm'
-        AND is_active = TRUE`,
+          user_id,
+          title,
+          message,
+          notification_type,
+          related_user_id,
+          related_invoice_id
+       )
+       SELECT
+          id,
+          'Invoice resubmitted',
+          $1,
+          'invoice_resubmitted',
+          $2,
+          $3
+       FROM users
+       WHERE role = 'pm'
+         AND is_active = TRUE`,
       [
         `${vendorName} resubmitted invoice ${invoice.invoice_number} after corrections.`,
         req.user.id,
@@ -544,8 +733,17 @@ router.put("/:id/resubmit", async (req, res) => {
 });
 
 
-// GET SINGLE INVOICE WITH LINE ITEMS, COMMENTS AND SCREENSHOTS
+// ==========================================
+// GET SINGLE INVOICE WITH ITEMS, COMMENTS
+// AND SCREENSHOTS
+// ==========================================
+
 router.get("/:id", async (req, res) => {
+  if (!isValidInvoiceId(req.params.id)) {
+  return res.status(400).json({
+    message: "Invalid invoice ID."
+  });
+}
   try {
     const result = await pool.query(
       `SELECT *
@@ -564,10 +762,27 @@ router.get("/:id", async (req, res) => {
     const [itemsResult, commentsResult, attachmentsResult] =
       await Promise.all([
         pool.query(
-          `SELECT *
-           FROM invoice_items
-           WHERE invoice_id = $1
-           ORDER BY line_number`,
+          `SELECT
+             ii.*,
+             COALESCE(
+               (
+                 SELECT jsonb_agg(
+                   jsonb_build_object(
+                     'id', u.id,
+                     'name', u.full_name
+                   )
+                   ORDER BY u.full_name
+                 )
+                 FROM users u
+                 WHERE u.id::text IN (
+                   SELECT jsonb_array_elements_text(ii.assigned_pm_ids)
+                 )
+               ),
+               '[]'::jsonb
+             ) AS assigned_pms
+           FROM invoice_items ii
+           WHERE ii.invoice_id = $1
+           ORDER BY ii.line_number`,
           [req.params.id]
         ),
 
@@ -601,7 +816,6 @@ router.get("/:id", async (req, res) => {
         )
       ]);
 
-    // Group screenshots by their respective comment.
     const attachmentsByComment = {};
 
     for (const attachment of attachmentsResult.rows) {
@@ -612,7 +826,6 @@ router.get("/:id", async (req, res) => {
       attachmentsByComment[attachment.comment_id].push(attachment);
     }
 
-    // Attach screenshots to comments.
     const comments = commentsResult.rows.map(comment => ({
       ...comment,
       attachments: attachmentsByComment[comment.id] || []

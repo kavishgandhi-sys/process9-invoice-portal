@@ -55,10 +55,22 @@ function Register() {
   return (
     <div className="register-page">
       <div className="register-card">
-        <div className="brand register-brand">
-          <div className="brand-logo">P9</div>
-          <span>Process9</span>
-        </div>
+        <div className="brand">
+    <img
+        src="/process9-logo.webp"
+        alt="Process9"
+        style={{
+            width: "100%",
+            maxWidth: "290px",
+            height: "auto",
+            objectFit: "contain",
+            background: "#ffffff",
+            borderRadius: "8px",
+            padding: "8px",
+            boxSizing: "border-box"
+        }}
+    />
+</div>
 
         <h2>Create your vendor account</h2>
         <p className="muted">

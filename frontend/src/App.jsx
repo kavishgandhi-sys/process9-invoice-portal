@@ -8,7 +8,6 @@ import {
 import { useAuth } from "./context/AuthContext";
 
 import Login from "./pages/Login";
-import Register from "./pages/Register";
 import Dashboard from "./pages/Dashboard";
 import VendorProfile from "./pages/VendorProfile";
 import Invoices from "./pages/Invoices";
@@ -29,7 +28,18 @@ function ProtectedRoute({ role, children }) {
   }
 
   if (user.role !== role) {
-    return <Navigate to={`/${user.role}/dashboard`} replace />;
+    const validRoles = ["vendor", "pm", "accounts"];
+
+    if (!validRoles.includes(user.role)) {
+      return <Navigate to="/login" replace />;
+    }
+
+    return (
+      <Navigate
+        to={`/${user.role}/dashboard`}
+        replace
+      />
+    );
   }
 
   return children;
@@ -53,7 +63,7 @@ function App() {
       {/* Common Routes */}
       <Route path="/" element={<HomeRedirect />} />
       <Route path="/login" element={<Login />} />
-      <Route path="/register" element={<Register />} />
+      
 
       {/* Vendor Routes */}
       <Route

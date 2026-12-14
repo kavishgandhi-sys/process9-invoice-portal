@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { apiRequest } from "../services/api";
+import Process9Header from "../components/Process9Header";
 
 const money = (value) =>
   Number(value || 0).toLocaleString("en-IN", {
@@ -26,6 +27,70 @@ const field = {
   boxSizing: "border-box",
   marginTop: "6px"
 };
+
+
+const printStyles = `
+  @media print {
+    @page {
+      size: A4;
+      margin: 12mm;
+    }
+
+    html, body, #root {
+      height: auto !important;
+      min-height: 0 !important;
+      overflow: visible !important;
+    }
+
+    body {
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+
+    #root, #root * {
+      overflow: visible !important;
+      max-height: none !important;
+    }
+
+    button,
+    a {
+      display: none !important;
+    }
+
+    table {
+      width: 100% !important;
+      min-width: 0 !important;
+      border-collapse: collapse !important;
+    }
+
+    th, td {
+      font-size: 9px !important;
+      padding: 7px !important;
+      overflow-wrap: anywhere;
+    }
+
+    tr {
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+
+    h1, h2, h3 {
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+
+    img {
+      max-width: 100% !important;
+    }
+
+    form input,
+    form select,
+    form textarea {
+      border: 1px solid #ddd !important;
+    }
+  }
+`;
+
 
 export default function AccountsInvoice() {
   const { id } = useParams();
@@ -71,9 +136,18 @@ export default function AccountsInvoice() {
           setPaymentMode(data.invoice.payment_mode);
         }
 
-        if (data.invoice?.tds_amount !== undefined) {
-          setTdsAmount(String(data.invoice.tds_amount));
-        }
+        const savedTds = Number(data.invoice?.tds_amount || 0);
+
+if (data.invoice?.status === "paid") {
+  setTdsAmount(String(savedTds));
+} else if (savedTds > 0) {
+  setTdsAmount(savedTds.toFixed(2));
+} else {
+  const defaultTds = Number(data.invoice?.total_amount || 0) * 0.02;
+  setTdsAmount(defaultTds.toFixed(2));
+} 
+
+
 
         if (data.invoice?.accounts_note) {
           setAccountsNote(data.invoice.accounts_note);
@@ -149,6 +223,9 @@ export default function AccountsInvoice() {
   const isPaid = invoice.status === "paid";
 
   return (
+    <>
+      <style>{printStyles}</style>
+      <Process9Header />
     <div style={{ maxWidth: "1100px", margin: "0 auto", padding: "30px 20px" }}>
       <Link to="/accounts/dashboard" style={{ textDecoration: "none" }}>
         ← Back to Accounts Dashboard
@@ -180,6 +257,10 @@ export default function AccountsInvoice() {
         <p><strong>Email:</strong> {invoice.vendor_email}</p>
         <p><strong>Address:</strong> {invoice.vendor_address || "-"}</p>
         <p><strong>PAN:</strong> {invoice.pan_number || "-"}</p>
+        <p>
+  <strong>Vendor GSTIN:</strong>{" "}
+  {invoice.vendor_gst_number || "-"}
+</p>
       </div>
 
       <div style={box}>
@@ -200,34 +281,67 @@ export default function AccountsInvoice() {
         <p><strong>Project Assigned By / Kind Attn:</strong> {invoice.kind_attn || "-"}</p>
         <p><strong>Bill To:</strong> {invoice.bill_to_name || "-"}</p>
         <p><strong>Bill To Address:</strong> {invoice.bill_to_address || "-"}</p>
+        <p>
+  <strong>Company GSTIN:</strong> 06AAFCP9379M1ZL
+</p>
         <p><strong>Terms:</strong> {invoice.terms || "-"}</p>
       </div>
 
       <div style={box}>
         <h2>Invoice Items</h2>
         <div style={{ overflowX: "auto" }}>
-          <table style={{ width: "100%", borderCollapse: "collapse", minWidth: "700px" }}>
-            <thead>
-              <tr style={{ background: "#f1f5f9", textAlign: "left" }}>
-                {["Project", "Task", "Description", "Work Date", "Unit Price", "Qty (Words)", "Amount"].map((heading) => (
-                  <th key={heading} style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>{heading}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {items.map((item) => (
-                <tr key={item.id}>
-                  <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>{item.project_name}</td>
-                  <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>{item.task_name}</td>
-                  <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>{item.description}</td>
-                  <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>{item.work_date ? new Date(item.work_date).toLocaleDateString("en-IN") : "-"}</td>
-                  <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>{money(item.unit_price)}</td>
-                  <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>{item.quantity_words}</td>
-                  <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>{money(item.line_total)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+       
+<table style={{ width: "100%", borderCollapse: "collapse", minWidth: "850px" }}>
+  <thead>
+    <tr style={{ background: "#f1f5f9", textAlign: "left" }}>
+      {[
+        "Project",
+        "Task",
+        "Source Language",
+        "Target Language",
+        "Unit Price",
+        "Qty (Words)",
+        "Amount"
+      ].map((heading) => (
+        <th
+          key={heading}
+          style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}
+        >
+          {heading}
+        </th>
+      ))}
+    </tr>
+  </thead>
+
+  <tbody>
+    {items.map((item) => (
+      <tr key={item.id}>
+        <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>
+          {item.project_name}
+        </td>
+        <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>
+          {item.task_name}
+        </td>
+        <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>
+          {item.source_language || "-"}
+        </td>
+        <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>
+          {item.target_language || "-"}
+        </td>
+        <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>
+          {money(item.unit_price)}
+        </td>
+        <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>
+          {item.quantity_words}
+        </td>
+        <td style={{ padding: "12px", borderBottom: "1px solid #e2e8f0" }}>
+          {money(item.line_total)}
+        </td>
+      </tr>
+    ))}
+  </tbody>
+</table>
+
         </div>
 
         <h3 style={{ textAlign: "right", marginTop: "20px" }}>
@@ -252,6 +366,39 @@ export default function AccountsInvoice() {
           ))}
         </div>
       )}
+
+<div style={box}>
+  <h2>Vendor Signature</h2>
+
+  {invoice.vendor_signature ? (
+    <div>
+      <img
+        src={invoice.vendor_signature}
+        alt="Vendor uploaded signature"
+        style={{
+          maxWidth: "280px",
+          maxHeight: "120px",
+          objectFit: "contain",
+          padding: "12px",
+          background: "#fff",
+          border: "1px solid #e2e8f0",
+          borderRadius: "8px"
+        }}
+      />
+
+      {invoice.vendor_signature_file_name && (
+        <p style={{ color: "#64748b", fontSize: "13px" }}>
+          {invoice.vendor_signature_file_name}
+        </p>
+      )}
+    </div>
+  ) : (
+    <p style={{ color: "#64748b" }}>
+      Vendor signature not available.
+    </p>
+  )}
+</div>
+
 
       <div style={box}>
         <h2>{isPaid ? "Payment Information" : "Record Payment"}</h2>
@@ -357,5 +504,7 @@ export default function AccountsInvoice() {
         </form>
       </div>
     </div>
+    </>
   );
 }
+

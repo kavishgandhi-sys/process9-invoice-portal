@@ -7,8 +7,15 @@ const AuthContext = createContext(null);
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(() => {
     try {
-      return JSON.parse(sessionStorage.getItem("user"));
+      const savedUser = sessionStorage.getItem("user");
+      const token = sessionStorage.getItem("token");
+
+      if (!savedUser || !token) return null;
+
+      return JSON.parse(savedUser);
     } catch {
+      sessionStorage.removeItem("user");
+      sessionStorage.removeItem("token");
       return null;
     }
   });
@@ -16,14 +23,24 @@ export function AuthProvider({ children }) {
   const login = async (email, password) => {
     const data = await apiRequest("/auth/login", {
       method: "POST",
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({
+        email: email.trim(),
+        password,
+      }),
     });
 
-    sessionStorage.setItem("token", data.token);
-    sessionStorage.setItem("user", JSON.stringify(data.user));
+    if (!data.token || !data.user) {
+      throw new Error("Invalid login response from server.");
+    }
 
-    setUser(data.user);
-    return data.user;
+    const loggedInUser = data.user;
+
+    sessionStorage.setItem("token", data.token);
+    sessionStorage.setItem("user", JSON.stringify(loggedInUser));
+
+    setUser(loggedInUser);
+
+    return loggedInUser;
   };
 
   const logout = () => {
